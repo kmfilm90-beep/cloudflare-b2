@@ -1,5 +1,5 @@
 //
-// Proxy Backblaze S3 compatible API requests, sending notifications to a webhook
+// Proxy Backblaze S3 compatible API requests, with 5-minute signed URL verification
 //
 // Adapted from https://github.com/obezuk/worker-signed-s3-template
 //
@@ -50,6 +50,51 @@ function createHeadResponse(response) {
     });
 }
 
+function timingSafeEqual(a, b) {
+    if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+        return false;
+    }
+    let mismatch = 0;
+    for (let i = 0; i < a.length; i++) {
+        mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    }
+    return mismatch === 0;
+}
+
+async function verifySignedUrl(request, secret) {
+    if (!secret) return false;
+
+    const url = new URL(request.url);
+    const expires = url.searchParams.get("expires");
+    const token = url.searchParams.get("token");
+
+    if (!expires || !token) return false;
+
+    const expiresNum = Number(expires);
+    const now = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(expiresNum) || now > expiresNum) return false;
+
+    const message = `${url.pathname}:${expires}`;
+    const key = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(secret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+    );
+    const sig = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        new TextEncoder().encode(message)
+    );
+    const expected = btoa(String.fromCharCode(...new Uint8Array(sig)))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+
+    return timingSafeEqual(token, expected);
+}
+
 function isListBucketRequest(env, path) {
     const pathSegments = path.split('/');
 
@@ -57,15 +102,30 @@ function isListBucketRequest(env, path) {
         || (env['BUCKET_NAME'] !== "$path" && path.length === 0); // https://bucket-name.endpoint/ or https://endpoint/
 }
 
-// Supress IntelliJ's "unused default export" warning
+// Suppress IntelliJ's "unused default export" warning
 // noinspection JSUnusedGlobalSymbols
 export default {
     async fetch(request, env) {
         // Only allow GET and HEAD methods
-        if (!['GET', 'HEAD'].includes(request.method)){
+        if (!['GET', 'HEAD'].includes(request.method)) {
             return new Response(null, {
                 status: 405,
                 statusText: "Method Not Allowed"
+            });
+        }
+
+        // Ensure SIGNING_SECRET is configured before checking tokens
+        if (!env.SIGNING_SECRET) {
+            return new Response("Server signing secret not configured", {
+                status: 500
+            });
+        }
+
+        // Enforce 5-minute signed URL verification
+        const isValid = await verifySignedUrl(request, env.SIGNING_SECRET);
+        if (!isValid) {
+            return new Response("Link expired or unauthorized", {
+                status: 403
             });
         }
 
@@ -130,9 +190,9 @@ export default {
                 // Remove leading file/ prefix from the path
                 url.pathname = path.replace(/^file\//, "");
             } else {
-                // Remove leading file/{bucket_name}/ prefix from the path 
+                // Remove leading file/{bucket_name}/ prefix from the path
                 url.pathname = path.replace(/^file\/[^/]+\//, "");
-            }            
+            }
         }
 
         // Sign the outgoing request
