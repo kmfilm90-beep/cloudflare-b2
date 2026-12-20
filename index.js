@@ -1,5 +1,6 @@
 //
-// Proxy Backblaze S3 compatible API requests, with 5-minute signed URL verification
+// Proxy Backblaze S3 compatible API requests, with signed URL verification,
+// Referer/Origin gating, and optional custom app-header enforcement
 //
 // Adapted from https://github.com/obezuk/worker-signed-s3-template
 //
@@ -20,6 +21,13 @@ const UNSIGNABLE_HEADERS = [
     'if-none-match',
     'if-range',
     'if-unmodified-since',
+    // App-level gate headers should never be forwarded or signed for B2
+    'x-app-key',
+];
+
+const ALLOWED_ORIGINS = [
+    "https://iskantv.com",
+    "https://www.iskantv.com",
 ];
 
 // URL needs colon suffix on protocol, and port as a string
@@ -35,9 +43,9 @@ function filterHeaders(headers, env) {
     // noinspection JSCheckFunctionSignatures
     return new Headers(Array.from(headers.entries())
         .filter(pair => !(
-            UNSIGNABLE_HEADERS.includes(pair[0])
-            || pair[0].startsWith('cf-')
-            || ('ALLOWED_HEADERS' in env && !env['ALLOWED_HEADERS'].includes(pair[0]))
+            UNSIGNABLE_HEADERS.includes(pair[0].toLowerCase())
+            || pair[0].toLowerCase().startsWith('cf-')
+            || ('ALLOWED_HEADERS' in env && !env['ALLOWED_HEADERS'].includes(pair[0].toLowerCase()))
         ))
     );
 }
@@ -59,6 +67,59 @@ function timingSafeEqual(a, b) {
         mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
     }
     return mismatch === 0;
+}
+
+function getCorsHeaders(request) {
+    const origin = request.headers.get("Origin");
+    const allowedOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
+    return {
+        "Access-Control-Allow-Origin": allowedOrigin,
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, X-App-Key",
+        "Vary": "Origin, Referer",
+    };
+}
+
+function isAllowedRefererOrOrigin(request) {
+    const origin = request.headers.get("Origin");
+    const referer = request.headers.get("Referer");
+
+    const matchesAllowed = (value) => {
+        if (!value) return false;
+        try {
+            const parsed = new URL(value);
+            const normalized = `${parsed.protocol}//${parsed.host}`;
+            return ALLOWED_ORIGINS.includes(normalized);
+        } catch {
+            return false;
+        }
+    };
+
+    // Blocks direct browser pastes (empty Referer & Origin) and foreign sites
+    return matchesAllowed(origin) || matchesAllowed(referer);
+}
+
+function authorizeRequest(request, env) {
+    if (!isAllowedRefererOrOrigin(request)) {
+        return new Response("Forbidden: invalid origin or referer", {
+            status: 403,
+            headers: getCorsHeaders(request),
+        });
+    }
+
+    // Optional custom header check (only enable if your client sends X-App-Key)
+    const requireAppKey = String(env.REQUIRE_APP_KEY || "false") === "true";
+    if (requireAppKey) {
+        const appKey = request.headers.get("X-App-Key") || "";
+        if (!env.APP_STREAM_KEY || !timingSafeEqual(appKey, env.APP_STREAM_KEY)) {
+            return new Response("Forbidden: invalid app key", {
+                status: 403,
+                headers: getCorsHeaders(request),
+            });
+        }
+    }
+
+    return null;
 }
 
 async function verifySignedUrl(request, secret) {
@@ -102,31 +163,60 @@ function isListBucketRequest(env, path) {
         || (env['BUCKET_NAME'] !== "$path" && path.length === 0); // https://bucket-name.endpoint/ or https://endpoint/
 }
 
+function withCorsHeaders(response, request) {
+    const headers = new Headers(response.headers);
+    const cors = getCorsHeaders(request);
+    for (const [key, value] of Object.entries(cors)) {
+        headers.set(key, value);
+    }
+    return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+    });
+}
+
 // Suppress IntelliJ's "unused default export" warning
 // noinspection JSUnusedGlobalSymbols
 export default {
     async fetch(request, env) {
-        // Only allow GET and HEAD methods
+        if (request.method === "OPTIONS") {
+            return new Response(null, {
+                status: 204,
+                headers: getCorsHeaders(request),
+            });
+        }
+
+        // Keep GET and HEAD so HTML5 <video> streaming and byte-range seeks work
         if (!['GET', 'HEAD'].includes(request.method)) {
             return new Response(null, {
                 status: 405,
-                statusText: "Method Not Allowed"
+                statusText: "Method Not Allowed",
+                headers: getCorsHeaders(request),
             });
         }
 
         // Ensure SIGNING_SECRET is configured before checking tokens
         if (!env.SIGNING_SECRET) {
             return new Response("Server signing secret not configured", {
-                status: 500
+                status: 500,
+                headers: getCorsHeaders(request),
             });
         }
 
-        // Enforce 5-minute signed URL verification
+        // Enforce signed URL verification first
         const isValid = await verifySignedUrl(request, env.SIGNING_SECRET);
         if (!isValid) {
             return new Response("Link expired or unauthorized", {
-                status: 403
+                status: 403,
+                headers: getCorsHeaders(request),
             });
+        }
+
+        // Enforce Referer/Origin and optional X-App-Key header
+        const authError = authorizeRequest(request, env);
+        if (authError) {
+            return authError;
         }
 
         const url = new URL(request.url);
@@ -146,7 +236,8 @@ export default {
         if (isListBucketRequest(env, path) && String(env['ALLOW_LIST_BUCKET']) !== "true") {
             return new Response(null, {
                 status: 404,
-                statusText: "Not Found"
+                statusText: "Not Found",
+                headers: getCorsHeaders(request),
             });
         }
 
@@ -245,12 +336,12 @@ export default {
 
             if (requestMethod === 'HEAD') {
                 // Original request was HEAD, so return a new Response without a body
-                return createHeadResponse(response);
+                return withCorsHeaders(createHeadResponse(response), request);
             }
 
             // Return whatever response we have rather than an error response
             // This response cannot be aborted, otherwise it will raise an exception
-            return response;
+            return withCorsHeaders(response, request);
         }
 
         // Send the signed request to B2
@@ -258,11 +349,10 @@ export default {
 
         if (requestMethod === 'HEAD') {
             const response = await fetchPromise;
-            // Original request was HEAD, so return a new Response without a body
-            return createHeadResponse(response);
+            return withCorsHeaders(createHeadResponse(response), request);
         }
 
-        // Return the upstream response unchanged
-        return fetchPromise;
+        const response = await fetchPromise;
+        return withCorsHeaders(response, request);
     },
 };
